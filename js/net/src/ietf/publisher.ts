@@ -7,6 +7,7 @@ import { type Stream, Writer } from "../stream.ts";
 import type { Timescale } from "../time.ts";
 import { withTimeout } from "../util/timeout.ts";
 import type { Session } from "./adapter.ts";
+import type * as Cluster from "./cluster.ts";
 import { Frame, Group as GroupMessage } from "./object.ts";
 import { fromWire } from "./priority.ts";
 import { PublishDone } from "./publish.ts";
@@ -76,6 +77,11 @@ export class Publisher {
 	#session: Session;
 	#requiresSolicitation: boolean;
 
+	// Our own advertisement route, on a session that negotiated the MoQ Cluster
+	// extension. We are a leaf, so every path we advertise is our own single Hop ID
+	// and costs nothing. `undefined` leaves advertisements in their base form.
+	#advert: Cluster.Advert | undefined;
+
 	// Our published broadcasts.
 	// It's a signal so we can live update any subscribe_namespace streams.
 	#broadcasts = new Signal<Map<Path.Valid, broadcast.Producer> | undefined>(new Map());
@@ -85,13 +91,15 @@ export class Publisher {
 	 * @param quic - The WebTransport session (for uni streams)
 	 * @param session - The session abstraction for bidi streams and request IDs
 	 * @param requiresSolicitation - Whether the peer's SETUP asked to be told on request
+	 * @param cluster - The MoQ Cluster session, when both sides declared a Hop ID
 	 *
 	 * @internal
 	 */
-	constructor(quic: WebTransport, session: Session, requiresSolicitation: boolean) {
+	constructor(quic: WebTransport, session: Session, requiresSolicitation: boolean, cluster?: Cluster.Session) {
 		this.#quic = quic;
 		this.#session = session;
 		this.#requiresSolicitation = requiresSolicitation;
+		this.#advert = cluster !== undefined ? { hops: [cluster.origin], cost: 0n } : undefined;
 	}
 
 	/**
@@ -327,7 +335,7 @@ export class Publisher {
 				}
 
 				await stream.writer.u53(SubscribeNamespaceEntry.id);
-				await new SubscribeNamespaceEntry({ suffix }).encode(stream.writer, version);
+				await new SubscribeNamespaceEntry({ suffix, cluster: this.#advert }).encode(stream.writer, version);
 				return true;
 			};
 			const withdraw = async (suffix: Path.Valid) => {
@@ -566,7 +574,7 @@ export class Publisher {
 			await withTimeout(
 				(async () => {
 					await stream.writer.u53(PublishNamespace.id);
-					const msg = new PublishNamespace({ requestId, trackNamespace: path });
+					const msg = new PublishNamespace({ requestId, trackNamespace: path, cluster: this.#advert });
 					await msg.encode(stream.writer, this.#session.version);
 
 					// Read response (RequestOk and PublishNamespaceOk share 0x07)

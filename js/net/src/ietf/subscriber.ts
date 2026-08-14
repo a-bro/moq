@@ -10,6 +10,7 @@ import type * as track from "../track.ts";
 import { withTimeout } from "../util/timeout.ts";
 import type { Session } from "./adapter.ts";
 import { TrackAliases } from "./aliases.ts";
+import type * as Cluster from "./cluster.ts";
 import { Frame, type Group as GroupMessage } from "./object.ts";
 import { toWire } from "./priority.ts";
 import { type Publish, PublishError } from "./publish.ts";
@@ -49,6 +50,11 @@ type SubscribeSetupState = {
 export class Subscriber {
 	#session: Session;
 
+	// Whether both sides declared a Hop ID, which is what decides whether an inbound
+	// advertisement carries a HOP_PATH. We are a leaf and never re-advertise, so the
+	// path itself is parsed and discarded.
+	#cluster: boolean;
+
 	// Publisher-chosen aliases used by incoming group streams.
 	#aliases = new TrackAliases<track.Producer>();
 
@@ -80,11 +86,13 @@ export class Subscriber {
 	/**
 	 * Creates a new Subscriber instance.
 	 * @param session - The session abstraction for bidi streams and request IDs
+	 * @param cluster - The MoQ Cluster session, when both sides declared a Hop ID
 	 *
 	 * @internal
 	 */
-	constructor(session: Session) {
+	constructor(session: Session, cluster?: Cluster.Session) {
 		this.#session = session;
+		this.#cluster = cluster !== undefined;
 	}
 
 	/**
@@ -221,7 +229,7 @@ export class Subscriber {
 
 						const msgType = await stream.reader.u53();
 						if (msgType === SubscribeNamespaceEntry.id) {
-							const entry = await SubscribeNamespaceEntry.decode(stream.reader, version);
+							const entry = await SubscribeNamespaceEntry.decode(stream.reader, version, this.#cluster);
 							if (released) break;
 							const path = Path.join(prefix, entry.suffix);
 

@@ -1,4 +1,7 @@
 export * from "./adapter.ts";
+// A namespace rather than a flat re-export: `Session` and `supported` are generic
+// enough names to collide with the modules around it.
+export * as Cluster from "./cluster.ts";
 export * from "./connection.ts";
 export * from "./control.ts";
 export * from "./fetch.ts";
