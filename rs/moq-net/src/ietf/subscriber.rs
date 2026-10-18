@@ -2658,6 +2658,7 @@ where
 					rendezvous: false,
 					range_filters: false,
 					authorization_token: None,
+					delivery_timeouts: Default::default(),
 				})
 				.await
 		}
@@ -11507,6 +11508,7 @@ mod stitch_tests {
 				rendezvous: false,
 				range_filters: false,
 				authorization_token: None,
+				delivery_timeouts: Default::default(),
 			}
 			.encode_msg(&mut Encoder::new(&mut body, egress.into()), egress)
 			.unwrap();
@@ -12058,6 +12060,7 @@ mod stitch_tests {
 					rendezvous: false,
 					range_filters: false,
 					authorization_token: None,
+					delivery_timeouts: Default::default(),
 				};
 				let mut body = Vec::new();
 				subscribe

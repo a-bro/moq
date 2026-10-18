@@ -83,8 +83,8 @@ pub fn to_stream_code(err: &StreamError, version: Version) -> u32 {
 	match err {
 		StreamError::Internal => INTERNAL_ERROR,
 		StreamError::Cancel => CANCELLED,
-		// We never negotiate the section 8 DELIVERY_TIMEOUT parameter, so this is only ever
-		// our own delivery deadline. That is what the code describes, and the same claim
+		// A subscriber's section 8 delivery timeouts set its max delay, whose stale groups
+		// end as `Old`, so this is only ever our own delivery deadline. That is what the code describes, and the same claim
 		// moq-lite makes with it, so a relay can carry a peer's timeout across either wire.
 		StreamError::DeliveryTimeout => DELIVERY_TIMEOUT,
 		// Flattened, as on the moq-lite wire: the session registry is disjoint, so the

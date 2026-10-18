@@ -232,6 +232,8 @@ pub(super) struct Update {
 	pub(super) authorization_token: Option<super::token::RequestToken>,
 	/// NEW_GROUP_REQUEST (draft-15+), which only a track advertising DYNAMIC_GROUPS takes.
 	pub(super) new_group: Option<u64>,
+	/// The delivery timeouts the update carries, each replacing the subscription's own.
+	pub(super) delivery_timeouts: super::DeliveryTimeouts,
 }
 
 impl Update {
@@ -270,6 +272,7 @@ impl Update {
 					refused,
 					authorization_token,
 					new_group: None,
+					delivery_timeouts: Default::default(),
 				});
 			}
 			// The request it updates, which the adapter already routed by.
@@ -317,6 +320,10 @@ impl Update {
 			refused,
 			authorization_token,
 			new_group,
+			delivery_timeouts: super::DeliveryTimeouts {
+				object: object_timeout,
+				subgroup: subgroup_timeout,
+			},
 		})
 	}
 
@@ -457,6 +464,14 @@ mod tests {
 			let mut buf = bytes::Bytes::from_static(&[2, 2, 0x02, 7, 0x04, 9]);
 			let update = crate::coding::decode_buf(&mut buf, version, Update::decode_body).unwrap();
 			assert!(update.refused.is_none(), "{version}: {:?}", update.refused);
+			assert_eq!(
+				update.delivery_timeouts,
+				super::super::DeliveryTimeouts {
+					object: Some(7),
+					subgroup: Some(9),
+				},
+				"{version}"
+			);
 		}
 	}
 

@@ -94,10 +94,14 @@ choices. They follow the product model.
   namespace prefixes are coalesced internally, so `DUPLICATE_SUBSCRIPTION` and
   `PREFIX_OVERLAP` are never sent.
 
-- **Delivery timeouts are advisory.** `OBJECT_DELIVERY_TIMEOUT` and
-  `SUBGROUP_DELIVERY_TIMEOUT` are accepted on subscriptions and their updates,
-  but do not drop objects or reset subgroups. Latency enforcement uses
-  presentation time instead of wall-clock delivery deadlines.
+- **Delivery timeouts set the max delay.** In Rust, `OBJECT_DELIVERY_TIMEOUT`
+  and `SUBGROUP_DELIVERY_TIMEOUT` on a subscription or its update set the
+  subscription's max delay to the smaller non-zero one, the budget a moq-lite
+  subscriber sets with Max Age. A superseded group is skipped, or its stream
+  reset, once a newer group is that far ahead in presentation time or arrived
+  that long ago, rather than on the draft's per-object timer, so the newest group
+  is never dropped. The timeouts are never forwarded upstream. JS accepts them
+  but does not drop objects or reset subgroups.
 
 - **Rendezvous waits are capped at zero.** A `SUBSCRIBE` with a positive
   `RENDEZVOUS_TIMEOUT` gets `TIMEOUT` immediately if no publisher exists;

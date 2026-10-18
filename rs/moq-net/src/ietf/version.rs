@@ -104,6 +104,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		let subscribe_ok = SubscribeOk {
@@ -178,6 +179,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		// Draft-20 spells Next Object as a Length of 2 and two zero fields; draft-22 as type 0x05.

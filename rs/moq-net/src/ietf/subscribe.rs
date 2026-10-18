@@ -45,6 +45,36 @@ pub struct Subscribe<'a> {
 	/// NEW_GROUP_REQUEST (0x32, draft-15+): the subscriber's largest known Group ID plus
 	/// one, or 0 when it knows none. Never encoded where the draft has no such parameter.
 	pub new_group: Option<u64>,
+	/// The subscriber's delivery timeouts. Never encoded: they belong to one subscription,
+	/// so a relay must not forward them upstream (draft-20 section 10.2.3).
+	pub delivery_timeouts: DeliveryTimeouts,
+}
+
+/// A subscription's OBJECT_DELIVERY_TIMEOUT (0x02, draft-15+) and SUBGROUP_DELIVERY_TIMEOUT
+/// (0x06, draft-18+) as the subscriber sent them, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryTimeouts {
+	pub object: Option<u64>,
+	pub subgroup: Option<u64>,
+}
+
+impl DeliveryTimeouts {
+	/// Apply a REQUEST_UPDATE's timeouts: each one it carries replaces ours.
+	pub fn update(&mut self, update: Self) {
+		self.object = update.object.or(self.object);
+		self.subgroup = update.subgroup.or(self.subgroup);
+	}
+
+	/// How late the subscriber can use a group: the smaller timeout, where zero means none
+	/// (draft-20 section 8). `None` when neither is set, which asks for everything.
+	pub fn deadline(&self) -> Option<std::time::Duration> {
+		[self.object, self.subgroup]
+			.into_iter()
+			.flatten()
+			.filter(|&millis| millis > 0)
+			.min()
+			.map(std::time::Duration::from_millis)
+	}
 }
 
 /// NEW_GROUP_REQUEST (0x32) and DYNAMIC_GROUPS (0x30) arrived in draft-15.
@@ -96,16 +126,17 @@ impl Message for Subscribe<'_> {
 					range_filters: false,
 					authorization_token,
 					new_group: None,
+					delivery_timeouts: DeliveryTimeouts::default(),
 				})
 			}
 			_ => {
 				decode_params!(r, version,
-					0x02 => _object_delivery_timeout: Option<u64>,
+					0x02 => object_delivery_timeout: Option<u64>,
 					0x03 => authorization_token: Vec<super::token::RequestToken>,
 					// 0x04 is MAX_CACHE_DURATION in draft-15 (a publisher parameter) and not a
 					// message parameter at all in draft-16. RENDEZVOUS_TIMEOUT arrives in draft-17.
 					0x04 => rendezvous_timeout: Option<u64> where !matches!(version, Version::Draft15 | Version::Draft16),
-					0x06 => _subgroup_delivery_timeout: Option<u64> where !matches!(version, Version::Draft14 | Version::Draft15 | Version::Draft16 | Version::Draft17),
+					0x06 => subgroup_delivery_timeout: Option<u64> where !matches!(version, Version::Draft14 | Version::Draft15 | Version::Draft16 | Version::Draft17),
 					0x10 => forward: Option<bool>,
 					0x20 => subscriber_priority: Option<u8>,
 					0x21 => filter: Option<Filter>,
@@ -155,6 +186,10 @@ impl Message for Subscribe<'_> {
 					range_filters,
 					authorization_token,
 					new_group,
+					delivery_timeouts: DeliveryTimeouts {
+						object: object_delivery_timeout,
+						subgroup: subgroup_delivery_timeout,
+					},
 				})
 			}
 		}
@@ -588,6 +623,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		let encoded = encode_message(&msg, Version::Draft14);
@@ -615,6 +651,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		let encoded = encode_message(&msg, Version::Draft15);
@@ -659,6 +696,7 @@ mod tests {
 				rendezvous: false,
 				range_filters: false,
 				authorization_token: None,
+				delivery_timeouts: Default::default(),
 			};
 			let decoded: Subscribe = decode_message(&encode_message(&subscribe, version), version).unwrap();
 			assert_eq!(decoded.new_group, expected, "{version}: SUBSCRIBE");
@@ -765,6 +803,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		for version in [Version::Draft17, Version::Draft18, Version::Draft19, Version::Draft20] {
@@ -799,6 +838,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		let encoded = encode_message(&msg, Version::Draft14);
@@ -941,9 +981,7 @@ mod tests {
 		assert_eq!(decoded.request_id, RequestId(999));
 	}
 
-	/// Every parameter the draft lets a message carry has to parse, even the ones we act on
-	/// nowhere: an unlisted key fails the whole message, which tears the session down
-	/// instead of letting the request reach its answer.
+	/// Both delivery timeouts reach the subscription, which serves to the smaller.
 	#[test]
 	fn subscribe_accepts_the_delivery_timeouts() -> Result<(), EncodeError> {
 		for version in [Version::Draft19, Version::Draft20] {
@@ -957,10 +995,41 @@ mod tests {
 				0x06 => 9000u64,
 			);
 
-			Subscribe::decode_msg(&mut Decoder::new(&body, version.into()), version)
+			let msg = Subscribe::decode_msg(&mut Decoder::new(&body, version.into()), version)
 				.unwrap_or_else(|e| panic!("{version}: {e}"));
+			assert_eq!(
+				msg.delivery_timeouts,
+				DeliveryTimeouts {
+					object: Some(5000),
+					subgroup: Some(9000),
+				},
+				"{version}"
+			);
+			assert_eq!(
+				msg.delivery_timeouts.deadline(),
+				Some(std::time::Duration::from_secs(5))
+			);
 		}
 		Ok(())
+	}
+
+	/// Zero means no timeout, so the other one decides, and neither asks for everything.
+	#[test]
+	fn delivery_deadline_is_the_smaller_nonzero_timeout() {
+		let timeouts = |object, subgroup| DeliveryTimeouts { object, subgroup };
+		let ms = std::time::Duration::from_millis;
+		assert_eq!(timeouts(None, None).deadline(), None);
+		assert_eq!(timeouts(Some(0), Some(0)).deadline(), None);
+		assert_eq!(timeouts(Some(0), Some(150)).deadline(), Some(ms(150)));
+		assert_eq!(timeouts(Some(100), None).deadline(), Some(ms(100)));
+		assert_eq!(timeouts(Some(200), Some(100)).deadline(), Some(ms(100)));
+
+		// An update replaces only the timeouts it carries.
+		let mut current = timeouts(None, Some(100));
+		current.update(timeouts(Some(200), None));
+		assert_eq!(current, timeouts(Some(200), Some(100)));
+		current.update(timeouts(None, Some(0)));
+		assert_eq!(current.deadline(), Some(ms(200)));
 	}
 
 	/// The opt-out has to reach the wire, or a subscriber that asked for no Track
@@ -988,6 +1057,7 @@ mod tests {
 				rendezvous: false,
 				range_filters: false,
 				authorization_token: None,
+				delivery_timeouts: Default::default(),
 			};
 
 			let encoded = encode_message(&msg, version);
@@ -1139,6 +1209,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		let encoded = encode_message(&msg, Version::Draft17);
@@ -1205,6 +1276,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		let encoded = encode_message(&msg, Version::Draft18);
@@ -1524,6 +1596,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 
 		#[rustfmt::skip]
@@ -1588,6 +1661,7 @@ mod tests {
 				rendezvous: false,
 				range_filters: false,
 				authorization_token: None,
+				delivery_timeouts: Default::default(),
 			};
 			let decoded: Subscribe = decode_message(&encode_message(&msg, version), version).unwrap();
 			assert!(!decoded.forward, "{version}");

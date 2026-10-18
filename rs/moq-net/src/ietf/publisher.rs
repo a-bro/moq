@@ -29,16 +29,29 @@ use super::{Message, Version, cluster, error::request, peer, request_update};
 /// Largest millisecond duration every implementation can carry losslessly.
 const MAX_SAFE_DELAY_MS: u64 = (1_u64 << 53) - 1;
 
-/// Build the serving-side subscription for a peer whose wire protocol carries no
-/// max delay preference. The receiver applies its own budget after the transfer.
-fn serving_subscription(subscriber_priority: u8) -> Subscription {
+/// Build the serving-side subscription for an IETF subscriber.
+fn serving_subscription(subscriber_priority: u8, timeouts: ietf::DeliveryTimeouts) -> Subscription {
 	Subscription {
 		priority: super::priority::from_wire(subscriber_priority),
-		// Demand can cross a Lite hop before the producer's retention bound is
-		// known, so use the largest duration that remains wire-encodable.
-		max_delay: Duration::from_millis(MAX_SAFE_DELAY_MS),
+		max_delay: serving_max_delay(timeouts),
 		..Default::default()
 	}
+}
+
+/// The max delay budget a subscriber's delivery timeouts ask for.
+///
+/// It follows the max delay rules rather than the draft's per-object timer: a group is
+/// late once a newer one is that far ahead in presentation time or arrived that long ago,
+/// so the newest group is never dropped.
+///
+/// Without one the draft delivers everything. Demand can cross a Lite hop before the
+/// producer's retention bound is known, so that is the largest duration that remains
+/// wire-encodable, and the same cap applies to a timeout.
+fn serving_max_delay(timeouts: ietf::DeliveryTimeouts) -> Duration {
+	let unbounded = Duration::from_millis(MAX_SAFE_DELAY_MS);
+	timeouts
+		.deadline()
+		.map_or(unbounded, |deadline| deadline.min(unbounded))
 }
 
 /// The Track Properties an answer describing the track carries: SUBSCRIBE_OK,
@@ -1169,7 +1182,8 @@ where
 					};
 
 					let order = msg.group_order.to_order();
-					let mut subscription = serving_subscription(msg.subscriber_priority).with_order(order);
+					let mut subscription =
+						serving_subscription(msg.subscriber_priority, msg.delivery_timeouts).with_order(order);
 					// Set before subscribing, so a relay that has no upstream subscription yet
 					// carries it on the SUBSCRIBE it opens, as the draft requires.
 					subscription.new_group = msg.new_group.and_then(|value| NewGroup::new(value, None));
@@ -1226,7 +1240,8 @@ where
 					// it carries.
 					let mut track_serve =
 						TrackServe::new(self.session.clone(), track, request_id, self.version, range, timescale)
-							.ranked(self.priority.clone());
+							.ranked(self.priority.clone())
+							.timeouts(msg.delivery_timeouts);
 
 					// Draft-20 replaced joining FETCH with subscription fills. Older drafts save
 					// the same boundary used by the subscription so the two streams never overlap.
@@ -1602,7 +1617,7 @@ where
 	}
 
 	/// Apply one REQUEST_UPDATE on an in-flight subscription, with no verdict pending: refuse
-	/// unsupported parameters, apply a priority, then start verifying a renewal's token, or
+	/// unsupported parameters, apply a priority and delivery timeouts, then start verifying a renewal's token, or
 	/// answer at once. A token-less update, or any update on a union-authorized request (which
 	/// holds no grant to renew), owes one answer so the peer's MAX_REQUEST_UPDATES credit is
 	/// restored.
@@ -1658,6 +1673,11 @@ where
 		}
 		if let Some(value) = update.new_group {
 			serve.request_new_group(value).map_err(failed)?;
+		}
+		if update.delivery_timeouts != ietf::DeliveryTimeouts::default() {
+			serve
+				.update_delivery_timeouts(update.delivery_timeouts)
+				.map_err(failed)?;
 		}
 		if let (Some(token), Some(grant)) = (update.authorization_token, request_grant) {
 			renewal.verify(grant.verify_renewal(&self.auth, token.0), update.request_id);
@@ -4030,6 +4050,8 @@ struct TrackServe<S: crate::transport::poll::Session> {
 	datagrams: bool,
 	/// A track that always has another group ready still lets the session's other tasks run.
 	budget: kio::coop::Budget,
+	/// The subscriber's delivery timeouts, which set the subscription's max delay.
+	timeouts: ietf::DeliveryTimeouts,
 }
 
 impl<S: crate::transport::poll::Session> TrackServe<S> {
@@ -4081,7 +4103,24 @@ impl<S: crate::transport::poll::Session> TrackServe<S> {
 			end: None,
 			terminal: Default::default(),
 			budget: kio::coop::Budget::new(32),
+			timeouts: Default::default(),
 		}
+	}
+
+	/// Remember the delivery timeouts the subscription was opened with, so an update that
+	/// carries only one of them keeps the other.
+	fn timeouts(mut self, timeouts: ietf::DeliveryTimeouts) -> Self {
+		self.timeouts = timeouts;
+		self
+	}
+
+	/// Apply a REQUEST_UPDATE's delivery timeouts, which move the max delay for the groups
+	/// already in flight as well as later ones.
+	fn update_delivery_timeouts(&mut self, update: ietf::DeliveryTimeouts) -> Result<(), Error> {
+		self.timeouts.update(update);
+		let mut subscription = self.track.subscription();
+		subscription.max_delay = serving_max_delay(self.timeouts);
+		self.track.update(subscription)
 	}
 
 	/// Rank this subscription's group streams in `queue`, shared with the session's other
@@ -6240,6 +6279,89 @@ mod serve_tests {
 		assert_eq!(occurrences(&session.log, &[0x07, 0, 1, 0]), 2);
 	}
 
+	/// A SUBSCRIBE's delivery timeouts become the subscription's max delay, which is what
+	/// the relay's cache and every group stream judge lateness by.
+	#[moq_clock::test]
+	async fn subscribe_delivery_timeouts_set_the_max_delay() {
+		let version = Version::Draft20;
+		for (object, subgroup, max_delay) in [
+			(None, None, Duration::from_millis(MAX_SAFE_DELAY_MS)),
+			(Some(0), Some(0), Duration::from_millis(MAX_SAFE_DELAY_MS)),
+			(Some(300), Some(100), Duration::from_millis(100)),
+			(Some(250), None, Duration::from_millis(250)),
+		] {
+			let h = serve(version);
+			let mut group = h.track.create_group(group::Info { sequence: 0 }).unwrap();
+			group.write_frame(timestamp(), b"head".as_slice()).unwrap();
+
+			let mut msg = subscribe(Filter::NextObject, None);
+			msg.delivery_timeouts = ietf::DeliveryTimeouts { object, subgroup };
+			let stream = Stream::open(&mut h.session.clone(), version).await.unwrap();
+			let mut serve = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, msg));
+			serve_until(serve.as_mut(), "the subscription reached the track", || {
+				h.track.subscription().is_some()
+			})
+			.await;
+			assert_eq!(
+				h.track.subscription().unwrap().max_delay,
+				max_delay,
+				"{object:?} {subgroup:?}"
+			);
+		}
+	}
+
+	/// A REQUEST_UPDATE replaces only the delivery timeouts it carries, and the max delay
+	/// follows the smaller of the two the subscription now holds.
+	#[moq_clock::test]
+	async fn subscription_update_moves_the_delivery_deadline() {
+		let version = Version::Draft20;
+		let h = serve(version);
+		let session = ScriptedSession::new(Vec::new());
+		let mut stream = Stream::open(&mut session.clone(), version).await.unwrap();
+		let opened = ietf::DeliveryTimeouts {
+			object: None,
+			subgroup: Some(20),
+		};
+		let mut serving = TrackServe::new(
+			h.session.clone(),
+			h.track.subscribe(serving_subscription(128, opened)),
+			RequestId(0),
+			version,
+			ServeRange::default(),
+			None,
+		)
+		.timeouts(opened);
+		let mut finished = false;
+		let mut run =
+			std::pin::pin!(
+				h.publisher
+					.run_subscription(&mut stream, &mut serving, &mut finished, async {}, None,)
+			);
+		assert!(futures::poll!(run.as_mut()).is_pending());
+		let max_delay = || h.track.subscription().unwrap().max_delay;
+		assert_eq!(max_delay(), Duration::from_millis(20));
+
+		for (update, expected) in [
+			// OBJECT_DELIVERY_TIMEOUT 40 leaves SUBGROUP_DELIVERY_TIMEOUT 20 the smaller.
+			(&[0x02, 0, 4, 2, 1, 0x02, 40][..], 20),
+			// SUBGROUP_DELIVERY_TIMEOUT 0 clears it, so OBJECT_DELIVERY_TIMEOUT decides.
+			(&[0x02, 0, 4, 4, 1, 0x06, 0], 40),
+			// OBJECT_DELIVERY_TIMEOUT 0 clears the last one: deliver everything again.
+			(&[0x02, 0, 4, 6, 1, 0x02, 0], MAX_SAFE_DELAY_MS),
+		] {
+			session.push(update);
+			for _ in 0..4 {
+				assert!(futures::poll!(run.as_mut()).is_pending(), "the update ended it");
+			}
+			assert_eq!(max_delay(), Duration::from_millis(expected), "{update:?}");
+		}
+		assert_eq!(
+			occurrences(&session.log, &[0x07, 0, 1, 0]),
+			3,
+			"every update is answered"
+		);
+	}
+
 	/// A priority update moves the group streams already in flight too, not only the
 	/// ones opened after it.
 	#[moq_clock::test]
@@ -7355,6 +7477,7 @@ mod serve_tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		}
 	}
 
@@ -12022,16 +12145,17 @@ mod tests {
 		slot
 	}
 
-	/// moq-transport cannot carry the receiver's max delay budget, so the serving
-	/// subscription must preserve everything the producer still retains.
+	/// The serving subscription keeps everything the producer retains unless the
+	/// subscriber's delivery timeouts bound it, and then skips the groups that trail the
+	/// live edge by more than the smaller one.
 	#[test]
-	fn serving_subscription_keeps_retained_backlog() {
+	fn serving_subscription_follows_the_delivery_timeouts() {
 		let producer = track::Producer::new(
 			std::sync::Arc::new(crate::broadcast::Info::default()),
 			"video",
 			crate::track::Info::timed(),
 		);
-		for millis in [0, 1000] {
+		for millis in [0, 1000, 2000] {
 			let mut group = producer.append_group().unwrap();
 			group
 				.write_frame(crate::Timestamp::from_millis(millis).unwrap(), b"frame".as_slice())
@@ -12039,17 +12163,26 @@ mod tests {
 			group.finish().unwrap();
 		}
 
-		let subscription = serving_subscription(128);
-		assert_eq!(subscription.max_delay.as_millis(), MAX_SAFE_DELAY_MS as u128);
-		let mut subscriber = producer.subscribe(subscription);
-		for sequence in [0, 1] {
-			let group = subscriber
-				.recv_group()
-				.now_or_never()
-				.expect("retained group should be ready")
-				.unwrap()
-				.expect("track should remain open");
-			assert_eq!(group.sequence, sequence);
+		let timeouts = |object, subgroup| ietf::DeliveryTimeouts { object, subgroup };
+		for (timeouts, max_delay, delivered) in [
+			(timeouts(None, None), MAX_SAFE_DELAY_MS, vec![0, 1, 2]),
+			(timeouts(Some(0), Some(0)), MAX_SAFE_DELAY_MS, vec![0, 1, 2]),
+			// Group 0 can present only until group 1 begins, 1000 ms behind the edge.
+			(timeouts(Some(500), Some(100)), 100, vec![1, 2]),
+			(timeouts(Some(u64::MAX), None), MAX_SAFE_DELAY_MS, vec![0, 1, 2]),
+		] {
+			let subscription = serving_subscription(128, timeouts);
+			assert_eq!(subscription.max_delay.as_millis(), max_delay as u128, "{timeouts:?}");
+			let mut subscriber = producer.subscribe(subscription);
+			for &sequence in &delivered {
+				let group = subscriber
+					.recv_group()
+					.now_or_never()
+					.expect("retained group should be ready")
+					.unwrap()
+					.expect("track should remain open");
+				assert_eq!(group.sequence, sequence, "{timeouts:?}");
+			}
 		}
 	}
 
@@ -14161,6 +14294,7 @@ mod tests {
 					rendezvous: false,
 					range_filters: false,
 					authorization_token: None,
+					delivery_timeouts: Default::default(),
 				},
 			)
 			.await
@@ -14516,6 +14650,7 @@ mod range_tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		}
 	}
 

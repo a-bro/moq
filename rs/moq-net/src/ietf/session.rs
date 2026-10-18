@@ -2579,6 +2579,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		}
 		.encode(&mut encoder, VERSION)
 		.unwrap();
@@ -2999,6 +3000,7 @@ mod tests {
 			rendezvous: false,
 			range_filters: false,
 			authorization_token: None,
+			delivery_timeouts: Default::default(),
 		};
 		let mut body = Vec::new();
 		let mut w = crate::coding::Encoder::new(&mut body, version.into());
