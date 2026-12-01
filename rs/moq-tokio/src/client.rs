@@ -260,10 +260,21 @@ impl Client {
 		Connection::new(self.clone(), addrs.into())
 	}
 
+	/// Dial QUIC from a fresh ephemeral UDP port from now on, in this clone only. A fixed
+	/// bind port never moves, and sessions already dialed keep their sockets.
+	#[cfg(feature = "noq")]
+	pub(crate) fn fresh_port(&mut self) -> crate::Result<()> {
+		if let Some(noq) = &mut self.noq {
+			noq.fresh_port()?;
+		}
+		Ok(())
+	}
+
 	/// Close every QUIC connection this client dialed, once each peer has been sent the
 	/// close.
 	///
-	/// Clones share one endpoint, so this closes theirs too. Dropping the connections
+	/// Clones share ownership of their endpoints, so this closes theirs too, including
+	/// the fresh sockets their reconnect loops opened after a GOAWAY. Dropping the connections
 	/// only queues the close, which nothing sends once the runtime stops: a process
 	/// that exits without this leaves each peer waiting out its idle timeout.
 	///

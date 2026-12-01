@@ -278,7 +278,13 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone)]
 pub(crate) struct NoqClient {
-	pub quic: noq::Endpoint,
+	/// The endpoint this clone dials from. A reconnect loop owns its clone, so a
+	/// fresh port replaces it there without moving any other clone or session.
+	dialer: Arc<Dialer>,
+	/// Every endpoint a clone dials from or a session still runs on, so
+	/// [`Self::close`] reaches the ones a fresh port replaced.
+	dialers: Arc<Mutex<Dialers>>,
+	bind: net::SocketAddr,
 	pub transport: Arc<noq::TransportConfig>,
 	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Connect::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
@@ -289,23 +295,21 @@ pub(crate) struct NoqClient {
 	/// How long the first candidate waits for the full DNS answer, RFC 8305's
 	/// Resolution Delay (see [`crate::connect::Config::resolution_delay`]).
 	pub resolution_delay: Duration,
+}
+
+/// A client endpoint and the UDP socket it owns.
+struct Dialer {
+	quic: noq::Endpoint,
 	/// Whether the bound socket really came back dual-stack, which decides
 	/// whether an IPv4 destination is reachable at all. Captured here because the
 	/// endpoint owns the socket from here on and `local_addr` can't tell us.
 	dual_stack: bool,
 }
 
-impl NoqClient {
-	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
-		let resolved = config.resolve();
-		let socket = crate::bind::udp(crate::bind::Udp::new(resolved.bind)).map_err(Error::BindSocket)?;
+impl Dialer {
+	fn bind(addr: net::SocketAddr) -> Result<Self> {
+		let socket = crate::bind::udp(crate::bind::Udp::new(addr)).map_err(Error::BindSocket)?;
 		let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-
-		let mut transport = noq::TransportConfig::default();
-		let quic = quic.resolve();
-		apply_transport(&mut transport, &quic);
-		apply_qlog(&mut transport, &quic, "client")?;
-		let transport = Arc::new(transport);
 
 		// There's a bit more boilerplate to make a generic endpoint.
 		let runtime = noq::default_runtime().ok_or(Error::NoRuntime)?;
@@ -313,24 +317,85 @@ impl NoqClient {
 
 		// Create the generic QUIC endpoint.
 		let quic = noq::Endpoint::new(endpoint_config, None, socket, runtime).map_err(Error::CreateEndpoint)?;
+		Ok(Self { quic, dual_stack })
+	}
+}
+
+struct Dialers {
+	closed: bool,
+	all: Vec<Arc<Dialer>>,
+}
+
+impl NoqClient {
+	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
+		let resolved = config.resolve();
+		let dialer = Arc::new(Dialer::bind(resolved.bind)?);
+
+		let mut transport = noq::TransportConfig::default();
+		let quic = quic.resolve();
+		apply_transport(&mut transport, &quic);
+		apply_qlog(&mut transport, &quic, "client")?;
+		let transport = Arc::new(transport);
 
 		Ok(Self {
-			quic,
+			dialers: Arc::new(Mutex::new(Dialers {
+				closed: false,
+				all: vec![dialer.clone()],
+			})),
+			dialer,
+			bind: resolved.bind,
 			transport,
 			http_bootstrap: config.tls.allows_http_bootstrap(),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
-			dual_stack,
 		})
 	}
 
-	/// Close every connection, then wait until each has sent its close to the peer.
+	/// Dial from a fresh ephemeral UDP port from now on, in this clone only; a fixed bind
+	/// port never moves.
+	///
+	/// Sessions already dialed keep the socket they run on, so a drained session serves on
+	/// undisturbed while its replacement dials from the new one.
+	pub fn fresh_port(&mut self) -> Result<()> {
+		if self.bind.port() != 0 {
+			return Ok(());
+		}
+		let mut dialers = self.dialers.lock().unwrap();
+		if dialers.closed {
+			return Ok(());
+		}
+		// Bound while the old socket is still open, so the kernel cannot hand its port back.
+		let dialer = Arc::new(Dialer::bind(self.bind)?);
+		tracing::info!(
+			old = ?self.dialer.quic.local_addr().ok(),
+			new = ?dialer.quic.local_addr().ok(),
+			"redialing from a fresh UDP port"
+		);
+		self.dialer = dialer.clone();
+		// Forget endpoints no clone dials from and no session runs on: nothing can reach
+		// them again, and dropping the last handle stops their driver and closes the socket.
+		dialers
+			.all
+			.retain(|dialer| Arc::strong_count(dialer) > 1 || dialer.quic.open_connections() > 0);
+		dialers.all.push(dialer);
+		Ok(())
+	}
+
+	/// Close every connection, including those on endpoints a fresh port replaced, then
+	/// wait until each has sent its close to the peer.
 	pub async fn close(self) {
-		self.quic.close(noq::VarInt::from_u32(0), b"client shutdown");
+		let all = {
+			let mut dialers = self.dialers.lock().unwrap();
+			dialers.closed = true;
+			dialers.all.clone()
+		};
+		for dialer in &all {
+			dialer.quic.close(noq::VarInt::from_u32(0), b"client shutdown");
+		}
 		// Not `wait_idle`, which also sits out each connection's 3 PTO closing
 		// period: that only repeats the close to a peer that already has it.
-		self.quic.wait_all_draining().await;
+		futures::future::join_all(all.iter().map(|dialer| dialer.quic.wait_all_draining())).await;
 	}
 
 	pub async fn connect(
@@ -353,12 +418,12 @@ impl NoqClient {
 		// Resolve, adapted to the local socket's family; the dial below races the
 		// answers Happy Eyeballs style as they land, so neither a broken family nor a
 		// lookup still waiting on its AAAA record can stall the connect.
-		let local = self.quic.local_addr().map_err(Error::LocalAddr)?;
+		let local = self.dialer.quic.local_addr().map_err(Error::LocalAddr)?;
 		let candidates = match addr.addresses() {
 			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
 			None => crate::resolve::Candidates::resolve(target, port, self.resolution_delay),
 		}
-		.with_local(local, self.dual_stack);
+		.with_local(local, self.dialer.dual_stack);
 
 		if url.scheme() == "http" {
 			// Insecure per-connection bootstrap: only honored when no stronger
@@ -418,7 +483,7 @@ impl NoqClient {
 		// CONNECT below, so the server sees a single request no matter how many
 		// addresses were dialed.
 		let connection = crate::failover::race(candidates, self.failover_delay, |addr| {
-			let endpoint = self.quic.clone();
+			let endpoint = self.dialer.quic.clone();
 			let config = config.clone();
 			let host_name = host_name.clone();
 			async move { Ok::<_, Error>(endpoint.connect_with(config, addr, &host_name)?.await?) }

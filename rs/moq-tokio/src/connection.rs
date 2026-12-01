@@ -812,6 +812,8 @@ impl Connection {
 	}
 
 	async fn run(shared: &Shared, client: Client, addrs: Addrs) -> crate::Result<()> {
+		#[cfg(feature = "noq")]
+		let mut client = client;
 		let backoff = client.backoff.clone();
 		let goaway = client.goaway.resolve();
 		let pacing = Pacing::new(&backoff);
@@ -903,6 +905,18 @@ impl Connection {
 						// After the predecessor is published, so a close woken by this
 						// status finds it and honors its handover deadline.
 						shared.migrating();
+
+						// A load balancer that pins flows by five-tuple sends a redial from the
+						// same socket straight back to the draining peer, which still accepts and
+						// drains it at once. A fresh port is a new flow it can steer elsewhere,
+						// and a new handshake gains nothing from the old socket. The predecessor
+						// keeps the socket it runs on; only the replacement dials from the new one.
+						#[cfg(feature = "noq")]
+						if addrs.as_slice().iter().any(|addr| quic_scheme(addr.url()))
+							&& let Err(err) = client.fresh_port()
+						{
+							tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
+						}
 
 						if healthy {
 							delay = initial;
@@ -1251,6 +1265,12 @@ fn retry_wait(delay: Duration, retry_start: tokio::time::Instant, timeout: Durat
 		return Some(wait);
 	}
 	Some(wait.min(timeout.checked_sub(retry_start.elapsed())?))
+}
+
+/// Whether a dial to `url` runs over the QUIC endpoint, whose socket a fresh port replaces.
+#[cfg(feature = "noq")]
+fn quic_scheme(url: &Url) -> bool {
+	matches!(url.scheme(), "http" | "https" | "moqt" | "moql")
 }
 
 /// Why a session stopped being the live one.
