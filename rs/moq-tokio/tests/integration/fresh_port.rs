@@ -1,9 +1,13 @@
-//! A permanently dropped UDP flow must not strand a reconnecting client.
+//! A permanently dropped UDP flow must not strand a reconnecting client, and neither must a
+//! GOAWAY behind a load balancer that pins flows by five-tuple.
 
 use std::{
 	collections::{HashMap, HashSet},
 	net::SocketAddr,
-	sync::{Arc, Mutex},
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+	},
 	time::Duration,
 };
 
@@ -290,4 +294,162 @@ async fn a_fixed_bind_port_survives_consecutive_failed_dials() {
 	assert_eq!(reconnect.connects(), 1);
 	drop(reconnect);
 	socket_step(client.close()).await;
+}
+
+/// A QUIC server publishing `origin`, reporting each session and where it came from.
+///
+/// Once `draining` is set it sends every new session a GOAWAY naming no URI as soon as it is
+/// accepted, as a draining server does to anything that still reaches it.
+async fn serve(
+	origin: moq_net::origin::Producer,
+	draining: Arc<AtomicBool>,
+) -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Session)>) {
+	let mut config = moq_tokio::listen::Config::default();
+	config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.tls.generate = vec!["localhost".into()];
+	let mut listener = config.init(Default::default()).unwrap().listen().await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let (send, recv) = mpsc::unbounded_channel();
+	tokio::spawn(async move {
+		while let Ok(request) = listener.accept().await {
+			let remote = request.remote_addr().unwrap();
+			let Ok(session) = request.with_publisher(&origin).ok().await else {
+				continue;
+			};
+			if draining.load(Ordering::SeqCst) {
+				session.goaway(moq_net::goaway::Goaway::new()).unwrap();
+			}
+			let _ = send.send((remote, session));
+		}
+	});
+	(addr, recv)
+}
+
+/// A load balancer stand-in: it pins each source to a backend on its first packet and keeps it
+/// there, sending only new flows to the backend `steer` names.
+async fn pin_flows(backends: [SocketAddr; 2]) -> (SocketAddr, Arc<AtomicUsize>) {
+	let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+	let addr = front.local_addr().unwrap();
+	let steer = Arc::new(AtomicUsize::new(0));
+	let pick = steer.clone();
+	tokio::spawn(async move {
+		let mut flows = HashMap::<SocketAddr, Arc<UdpSocket>>::new();
+		let mut buf = vec![0; 65536];
+		while let Ok((len, source)) = front.recv_from(&mut buf).await {
+			let back = match flows.get(&source) {
+				Some(back) => back.clone(),
+				None => {
+					let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+					back.connect(backends[pick.load(Ordering::SeqCst)]).await.unwrap();
+					let (front, reply) = (front.clone(), back.clone());
+					tokio::spawn(async move {
+						let mut buf = vec![0; 65536];
+						while let Ok(len) = reply.recv(&mut buf).await {
+							let _ = front.send_to(&buf[..len], source).await;
+						}
+					});
+					flows.insert(source, back.clone());
+					back
+				}
+			};
+			let _ = back.send(&buf[..len]).await;
+		}
+	});
+	(addr, steer)
+}
+
+async fn next<T>(recv: &mut mpsc::UnboundedReceiver<T>) -> T {
+	kio::clock::timeout(Duration::from_secs(5), recv.recv())
+		.await
+		.expect("nothing arrived")
+		.expect("the sender stopped")
+}
+
+/// An empty-URI GOAWAY redials from another source port.
+#[tokio::test]
+async fn a_goaway_redials_from_a_fresh_port() {
+	kio::clock::host_time(); // real UDP sockets
+	let (peer, mut sessions) = serve(moq_tokio::origin::spawn(), Default::default()).await;
+	let client = client("127.0.0.1:0".parse().unwrap());
+	let _connection = connect(&client, peer);
+
+	let (first, drained) = next(&mut sessions).await;
+	drained.goaway(moq_net::goaway::Goaway::new()).unwrap();
+	let (second, _replacement) = next(&mut sessions).await;
+	assert_ne!(
+		first.port(),
+		second.port(),
+		"the redial reused the drained session's port"
+	);
+}
+
+/// A configured nonzero bind port is the only port the client sends from, GOAWAY or not.
+#[tokio::test]
+async fn a_fixed_bind_port_survives_a_goaway() {
+	kio::clock::host_time(); // real UDP sockets
+	let origin = moq_tokio::origin::spawn();
+	let (peer, mut sessions) = serve(origin, Default::default()).await;
+	let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+	let bind = reserved.local_addr().unwrap();
+	drop(reserved);
+	let client = client(bind);
+	let _connection = connect(&client, peer);
+
+	let (first, drained) = next(&mut sessions).await;
+	assert_eq!(first, bind);
+	drained.goaway(moq_net::goaway::Goaway::new()).unwrap();
+	let (second, _replacement) = next(&mut sessions).await;
+	assert_eq!(second, bind, "a fixed bind port changed");
+}
+
+/// Behind a balancer that pins flows, a drained server that keeps accepting would drain every
+/// redial from the old port. A fresh port is a new flow, which reaches the other server, while
+/// the drained session keeps its own flow to the old one until the handover.
+#[tokio::test]
+async fn a_drain_behind_a_flow_pinning_balancer_reaches_another_server() {
+	const WAIT: Duration = Duration::from_secs(5);
+	kio::clock::host_time(); // real UDP sockets
+
+	// A broadcast only A serves, so a subscription to it stays on the drained session.
+	let origin_a = moq_tokio::origin::spawn();
+	let route = origin_a.route("cam", moq_net::origin::RouteOptions::default()).unwrap();
+	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	let track = route.broadcast().create_track("video", info).unwrap();
+
+	let draining_a = Arc::new(AtomicBool::new(false));
+	let (peer_a, mut sessions_a) = serve(origin_a, draining_a.clone()).await;
+	let (peer_b, mut sessions_b) = serve(moq_tokio::origin::spawn(), Default::default()).await;
+	let (front, steer) = pin_flows([peer_a, peer_b]).await;
+	let subscriber = moq_tokio::origin::spawn();
+	let client = client("127.0.0.1:0".parse().unwrap()).with_subscriber(subscriber.clone());
+	let _connection = connect(&client, front);
+	let (_, drained) = next(&mut sessions_a).await;
+
+	let cam = kio::clock::timeout(WAIT, subscriber.consume().request("cam", None))
+		.await
+		.expect("never announced")
+		.unwrap();
+	let mut video = cam.track("video").unwrap().subscribe(None).await.unwrap();
+
+	// Drain A: the balancer sends it no new flows, and it drains whatever still arrives.
+	steer.store(1, Ordering::SeqCst);
+	draining_a.store(true, Ordering::SeqCst);
+	drained.goaway(moq_net::goaway::Goaway::new()).unwrap();
+
+	let _replacement = next(&mut sessions_b).await;
+	assert!(sessions_a.try_recv().is_err(), "a redial reached the draining server");
+
+	// Written after the replacement connected, so it can only arrive over the drained
+	// session's old flow.
+	let group = track
+		.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"after".as_ref()))
+		.unwrap();
+	group.finish().unwrap();
+	let mut group = kio::clock::timeout(WAIT, video.recv_group())
+		.await
+		.expect("the drained session lost its flow")
+		.unwrap()
+		.expect("the track ended");
+	let frame = group.read_frame().await.unwrap().expect("the group ended");
+	assert_eq!(&frame.payload[..], b"after");
 }

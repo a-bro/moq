@@ -1472,6 +1472,18 @@ impl Connection {
 					if let Some((session, deadline)) = policy.predecessor() {
 						shared.migrating(session, deadline);
 					}
+					// A load balancer that pins flows by five-tuple sends a redial from the same
+					// socket straight back to the draining peer, which still accepts and drains it
+					// at once. A fresh port is a new flow it can steer elsewhere, and a new
+					// handshake gains nothing from the old socket. The predecessor keeps the
+					// socket it runs on; only the replacement dials from the new one. Skipped when
+					// a probe leaving the WebSocket fallback already reached the peer over QUIC.
+					if dial.is_none()
+						&& policy.targets().iter().any(|addr| quic_scheme(addr.url()))
+						&& let Err(err) = client.fresh_port()
+					{
+						tracing::warn!(%err, "no fresh UDP port; redialing from the old one");
+					}
 				}
 				Action::Retired => shared.retired(),
 				Action::Offline(failure) => {
